@@ -469,6 +469,21 @@ var _ = DescribeTableSubtree("NVKE with backend", withNicoVMSReleaseEntries(
 	// worker, on a site that already exists. The site lane's entry carries
 	// the same tenant under a container that also counts the site node.
 	Entry("nico-forge", Ordered, ContinueOnFailure, Label("nico-forge", "needs:cpu=1", "needs:gpu=1"), nicoForgeTenant()),
+	// The DSX datahall's tenant against a site controller that already exists,
+	// as nico-forge above is Forge's. The site lane carries the same tenant
+	// on a site it builds; this one lets a site built some other way, and kept
+	// after the run, qualify the tenant lifecycle without building a second
+	// site.
+	//
+	// The same opt-in as nico-forge, for the same reason: it creates real
+	// instances in a real datahall, so only its own label selects it. It
+	// decodes -e2e.environment as a DSX declaration and fails on a Forge one,
+	// as nico-forge does the other way round, so a run selects one of the two.
+	//
+	// needs: as nico-forge's. At a datahall whose machines are all GPU trays
+	// the control plane falls back to the GPU shape, so both machines are
+	// trays there; nicoDSXTenant says why.
+	Entry("nico-dsx", Ordered, ContinueOnFailure, Label("nico-dsx", "needs:cpu=1", "needs:gpu=1"), nicoDSXTenant()),
 )...)
 
 // nicoForgeTenant is the Forge tenant both the nico-forge lane and the site

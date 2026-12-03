@@ -1045,6 +1045,7 @@ providers by name. Measured against this tree with `-ginkgo.dry-run` and
 | label filter | specs | which |
 |---|---|---|
 | `nico-forge && !site-controller` | 42 | the tenant, against the site controller in the kube context |
+| `nico-dsx && !site-controller` | 42 | the DSX tenant, against the site controller in the kube context |
 | `site-controller && !nico-dsx` | 80 | the lane that builds a site, its own tenant included |
 | `nico-forge` | 84 | both |
 | `site-controller` | 122 | the site lane carrying every dialect's tenant, and so the foreign one that fails the run |
@@ -1134,6 +1135,16 @@ site lane registers one tenant entry per dialect and each decodes the
 environment strictly, so a hand-run selects its own with
 `-ginkgo.label-filter="site-controller && !nico-forge"`; the workflow does the
 same from the provider it resolved.
+
+The DSX tenant also has an entry against an existing site controller, like
+the Forge one: `-ginkgo.label-filter="nico-dsx && !site-controller"` selects it
+with no `-e2e.site-stage`, and it creates the tenant through the site
+controller in the kube context, then deletes it. It reads the same
+`-e2e.environment=dsx`, `-e2e.capabilities` and `-e2e.versions` (`kube`,
+`cni-ovn` and the OS-image pairs) as the site lane's tenant. Unless the
+lifecycle config keeps it, a cluster the controller accepted is deleted in
+cleanup even when it never became ready, since no site teardown follows to
+sweep it.
 
 The DSX datahall is **amd64 only**, which is what an absent `arch` capability
 already defaults to, so the capability below is explicit rather than required.

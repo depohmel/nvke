@@ -6,6 +6,7 @@ package e2e
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"net/netip"
@@ -87,6 +88,12 @@ type tenantTest struct {
 	// k8sClientset reads what the controller-runtime k8sClient cannot: the log
 	// of a failed verifier pod.
 	k8sClientset kubernetes.Interface
+	// accepted is the cluster the controller accepted a create for. It is set
+	// as soon as the create succeeds, before the list and readiness checks
+	// that decide whether cluster is set, so AfterAll can still delete a
+	// cluster this run owns when one of those checks fails. cluster stays nil
+	// in that case, which keeps the post-create validations skipped.
+	accepted *api.Cluster
 }
 
 var _ = DescribeTableSubtree("NVKE with backend", withNicoVMSReleaseEntries(
@@ -873,10 +880,15 @@ func tenantSubtree(resolve managementResolver) func(spec testSpec) {
 			// Use AfterAll so the cluster is removed even if a spec before the
 			// delete spec fails (or the delete spec is skipped). It is a no-op
 			// once the controller has accepted a delete for the cluster.
-			switch {
-			case deleted, test.cluster == nil:
-			case keepCluster:
-			case deleteAccepted:
+			//
+			// It also covers a cluster the controller accepted that then failed
+			// the list or readiness check, so never reached test.cluster. On a
+			// site this run built, the site sweep would catch it; on a site
+			// controller that outlives the run, nothing else deletes it.
+			target, cleanup := planTenantCleanup(test.cluster, test.accepted, deleted, keepCluster, deleteAccepted)
+			switch cleanup {
+			case tenantCleanupNone, tenantCleanupKeep:
+			case tenantCleanupLeaveToSweep:
 				// The controller already accepted a delete for this cluster and the wait
 				// ran out without it going. Asking again changes nothing, and
 				// waiting again spends the suite's remaining time
@@ -887,9 +899,9 @@ func tenantSubtree(resolve managementResolver) func(spec testSpec) {
 				// suite timeout then killed the teardown before it released the
 				// site.
 				GinkgoLogr.Info("tenant delete already accepted but not complete; leaving it to the site sweep rather than waiting again",
-					"cluster", test.cluster.ID)
-			default:
-				deleted = test.deleteClusterAndWait(ctx, &deleteAccepted)
+					"cluster", target.ID)
+			case tenantCleanupDelete:
+				deleted = test.deleteAndWait(ctx, target.ID, &deleteAccepted)
 			}
 			// Sized to what this node can actually contain rather than to the
 			// suite: WaitForClusterDeleted is bounded by the entry's
@@ -1264,15 +1276,15 @@ func (t *tenantTest) initCluster(ctx context.Context, b testSpec) {
 	}
 	t.log.Info("Using control-plane VIP (empty means none configured)", "controlPlaneVIP", t.spec.ControlPlane.ControlPlaneVIP)
 
-	By(fmt.Sprintf("Creating the %s tenant cluster", t.spec.Backend))
-	cluster, err := t.lifecycle.CreateCluster(ctx, t.spec)
-	Expect(err).NotTo(HaveOccurred(), "should create the cluster")
-	t.log.Info("Created cluster", "name", cluster.Name, "id", cluster.ID)
-
-	By("Verifying the tenant cluster appears in the cluster list")
-	listedCluster, err := t.lifecycle.GetByName(ctx, cluster.Name)
-	Expect(err).NotTo(HaveOccurred(), "should list the created cluster by name")
-	Expect(listedCluster.ID).To(Equal(cluster.ID), "listed cluster should match the created cluster")
+	By(fmt.Sprintf("Creating the %s tenant cluster and verifying it appears in the cluster list", t.spec.Backend))
+	cluster, err := createListedCluster(ctx, t.lifecycle, t.spec)
+	// Recorded before the error is checked: a cluster the controller accepted
+	// is this run's to delete even when the list check after it failed.
+	t.accepted = cluster
+	if cluster != nil {
+		t.log.Info("Created cluster", "name", cluster.Name, "id", cluster.ID)
+	}
+	Expect(err).NotTo(HaveOccurred(), "should create the cluster and list it by name")
 
 	By("Waiting for the tenant cluster to be provisioned")
 	start := time.Now()
@@ -1295,6 +1307,74 @@ func (t *tenantTest) initCluster(ctx context.Context, b testSpec) {
 	t.log.Info("Cluster provisioned", "name", cluster.Name, "duration", time.Since(start).Round(time.Second).String())
 
 	t.cluster = cluster
+}
+
+// createListedCluster creates spec through lc and checks that the cluster list
+// returns the same cluster by name. It returns the accepted cluster whenever the
+// create succeeded, even when the list check then fails, so the caller can
+// still delete a cluster it owns. It returns nil only when the create failed.
+func createListedCluster(ctx context.Context, lc clusterLifecycle, spec nvke.ClusterSpec) (*api.Cluster, error) {
+	created, err := lc.CreateCluster(ctx, spec)
+	if err != nil {
+		return nil, fmt.Errorf("creating the cluster: %w", err)
+	}
+	if created == nil {
+		return nil, errors.New("creating the cluster: the controller returned no cluster")
+	}
+	listed, err := lc.GetByName(ctx, created.Name)
+	if err != nil {
+		return created, fmt.Errorf("listing created cluster %s by name: %w", created.Name, err)
+	}
+	if listed == nil || listed.ID != created.ID {
+		return created, fmt.Errorf("listing created cluster %s by name returned %v, want %s", created.Name, clusterIDOrNil(listed), created.ID)
+	}
+	return created, nil
+}
+
+// clusterIDOrNil formats a cluster's ID for an error message, or "nil" when there is no cluster.
+func clusterIDOrNil(c *api.Cluster) string {
+	if c == nil {
+		return "nil"
+	}
+	return c.ID.String()
+}
+
+// tenantCleanup is what a tenant lane's AfterAll still has to do with its cluster.
+type tenantCleanup int
+
+const (
+	// tenantCleanupNone: nothing was created, or the delete already finished.
+	tenantCleanupNone tenantCleanup = iota
+	// tenantCleanupKeep: the lifecycle config keeps the cluster.
+	tenantCleanupKeep
+	// tenantCleanupLeaveToSweep: the controller accepted a delete and the wait expired.
+	tenantCleanupLeaveToSweep
+	// tenantCleanupDelete: the cluster still has to be deleted.
+	tenantCleanupDelete
+)
+
+// planTenantCleanup chooses the AfterAll cleanup and the cluster it applies to.
+//
+// ready is the cluster that passed the list and readiness checks, and accepted
+// is the cluster the controller accepted a create for. accepted is used only
+// when ready is nil: a create that failed after it was accepted still leaves a
+// cluster this run owns, and nothing else deletes it on a site that outlives
+// the run.
+func planTenantCleanup(ready, accepted *api.Cluster, deleted, keep, deleteAccepted bool) (*api.Cluster, tenantCleanup) {
+	target := ready
+	if target == nil {
+		target = accepted
+	}
+	switch {
+	case deleted, target == nil:
+		return nil, tenantCleanupNone
+	case keep:
+		return target, tenantCleanupKeep
+	case deleteAccepted:
+		return target, tenantCleanupLeaveToSweep
+	default:
+		return target, tenantCleanupDelete
+	}
 }
 
 // tenantDiagnostics is written beside the run log, in the directory the suite
@@ -1359,33 +1439,41 @@ func validateTenantAccessSecretGCPostDelete(test *tenantTest) {
 // seconds of taking it.
 func (t *tenantTest) deleteClusterAndWait(ctx context.Context, accepted *bool) bool {
 	GinkgoHelper()
+	return t.deleteAndWait(ctx, t.cluster.ID, accepted)
+}
+
+// deleteAndWait is deleteClusterAndWait for the cluster id names, which the
+// AfterAll cleanup also uses for a cluster that was accepted but never became
+// ready and so never reached t.cluster.
+func (t *tenantTest) deleteAndWait(ctx context.Context, id openapi_types.UUID, accepted *bool) bool {
+	GinkgoHelper()
 	var instances []string
 	if t.mgmt.Instances != nil {
-		instances = t.tenantInstances(ctx)
+		instances = t.tenantInstances(ctx, id)
 	}
 	By("Deleting the tenant cluster")
-	Expect(t.lifecycle.DeleteCluster(ctx, t.cluster.ID)).To(Succeed())
+	Expect(t.lifecycle.DeleteCluster(ctx, id)).To(Succeed())
 	*accepted = true
 	if len(instances) > 0 {
 		By("Waiting for Forge to report the tenant's instances Terminating")
 		waitCtx, cancel := context.WithTimeout(ctx, tenantTerminating)
 		defer cancel()
 		Expect(t.mgmt.Instances.WaitTerminating(waitCtx, instances)).To(Succeed())
-		terminatingTenants[t.cluster.ID] = true
-		t.log.Info("tenant instances are Terminating; Forge releases them from here", "cluster", t.cluster.ID, "instances", instances)
+		terminatingTenants[id] = true
+		t.log.Info("tenant instances are Terminating; Forge releases them from here", "cluster", id, "instances", instances)
 		return false
 	}
 	By("Waiting for the tenant cluster to be deleted")
-	Expect(t.lifecycle.WaitForClusterDeleted(ctx, t.cluster.ID)).To(Succeed())
+	Expect(t.lifecycle.WaitForClusterDeleted(ctx, id)).To(Succeed())
 	return true
 }
 
-// tenantInstances is the Forge instance behind every node of the tenant, or
-// nil when any node does not name one. Nil falls back to waiting for the
-// cluster itself, which is slower but cannot pass while a machine is still
+// tenantInstances is the Forge instance behind every node of the tenant id
+// names, or nil when any node does not name one. Nil falls back to waiting for
+// the cluster itself, which is slower but cannot pass while a machine is still
 // in service.
-func (t *tenantTest) tenantInstances(ctx context.Context) []string {
-	nodes, err := t.nvke.ListClusterNodes(ctx, t.cluster.ID)
+func (t *tenantTest) tenantInstances(ctx context.Context, id openapi_types.UUID) []string {
+	nodes, err := t.nvke.ListClusterNodes(ctx, id)
 	if err != nil {
 		t.log.Info("could not list the tenant's nodes; waiting for the cluster to be deleted instead", "error", err.Error())
 		return nil
